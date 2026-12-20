@@ -1,0 +1,45 @@
+name: Publish road data (作り直さずに公開だけ)
+
+# Build road data の公開だけが失敗したとき用。run_id にその実行の番号を入れる
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build road data の実行番号（URL の runs/ の後ろ）
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install osmium
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: out-*
+          path: out
+          merge-multiple: true
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: 一覧（catalog.json）を作って Releases に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(TZ=Asia/Tokyo date +%Y.%m.%d)
+          TAG=data-$(TZ=Asia/Tokyo date +%Y%m%d-%H%M)
+          python -c "import sys; sys.path.insert(0,'tools'); import build_japan as b; b.catalog('out', '$VER')"
+          ls out/*.gz | wc -l
+          gh release create "$TAG" out/catalog.json out/*.gz --latest --target "$GITHUB_SHA" \
+            --title "道路データ $VER" \
+            --notes "Road ATC 用の道路データ（県ごと・高速道路の路線ごと）。© OpenStreetMap contributors (ODbL)。標高は国土地理院 標高タイルを加工して作成。"
+          # 古い版は 2 つだけ残す
+          gh release list --limit 100 --json tagName -q '.[].tagName' | grep '^data-' | sort -r | tail -n +3 | while read t; do
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
