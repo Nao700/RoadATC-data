@@ -1,0 +1,149 @@
+name: Build road data (全国)
+
+# 手動で実行する（Actions → Build road data → Run workflow）
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PBF_URL: https://download.geofabrik.de/asia/japan-latest.osm.pbf
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y osmium-tool
+      - run: pip install osmium
+      - name: 全国の OSM データを取得
+        run: curl -fL --retry 5 -o japan.osm.pbf "$PBF_URL" && ls -la japan.osm.pbf
+      - name: 必要なものだけに絞る
+        run: |
+          osmium tags-filter japan.osm.pbf \
+            w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified \
+            n/railway=level_crossing,crossing n/highway=stop,traffic_signals,motorway_junction n/barrier=toll_booth \
+            -o roads.pbf
+          osmium tags-filter japan.osm.pbf nwr/highway=services,rest_area w/highway=service,motorway_link -o sa.pbf
+          osmium tags-filter japan.osm.pbf w/natural=coastline nwr/natural=water nwr/waterway=riverbank nwr/landuse=reservoir r/admin_level=4 -o base.pbf
+          ls -la *.pbf
+          rm japan.osm.pbf
+      - name: 県境と SA/PA
+        run: python tools/build_japan.py prepare roads.pbf sa.pbf base.pbf work/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: work
+          path: |
+            roads.pbf
+            base.pbf
+            work/
+          retention-days: 2
+          compression-level: 0
+
+  prefs:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { g: hokkaido, codes: "1" }
+          - { g: tohoku, codes: "2 3 4 5 6 7" }
+          - { g: kanto1, codes: "8 9 10 11 12" }
+          - { g: kanto2, codes: "13 14 19 22" }
+          - { g: chubu1, codes: "15 16 17 18 20" }
+          - { g: chubu2, codes: "21 23 24 25" }
+          - { g: kinki, codes: "26 27 28 29 30" }
+          - { g: chushi, codes: "31 32 33 34 35 36 37 38 39" }
+          - { g: kyushu, codes: "40 41 42 43 44 45 46 47" }
+    env:
+      DEM_CACHE: ${{ github.workspace }}/dem
+      DEM_THREADS: '3'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install osmium
+      - uses: actions/download-artifact@v4
+        with:
+          name: work
+      - name: 標高タイルの保存分
+        uses: actions/cache@v4
+        with:
+          path: dem
+          key: dem-${{ matrix.g }}-${{ github.run_id }}
+          restore-keys: dem-${{ matrix.g }}-
+      - run: python tools/build_japan.py prefs roads.pbf base.pbf work/ out/ ${{ matrix.codes }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.g }}
+          path: out/
+          retention-days: 2
+          compression-level: 0
+
+  routes:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DEM_CACHE: ${{ github.workspace }}/dem
+      DEM_THREADS: '3'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install osmium
+      - uses: actions/download-artifact@v4
+        with:
+          name: work
+      - name: 標高タイルの保存分
+        uses: actions/cache@v4
+        with:
+          path: dem
+          key: dem-routes-${{ github.run_id }}
+          restore-keys: dem-routes-
+      - run: python tools/build_japan.py routes roads.pbf work/ out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out-routes
+          path: out/
+          retention-days: 2
+          compression-level: 0
+
+  publish:
+    needs: [prefs, routes]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: out-*
+          path: out
+          merge-multiple: true
+      - name: 一覧（catalog.json）を作って Releases に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(TZ=Asia/Tokyo date +%Y.%m.%d)
+          TAG=data-$(TZ=Asia/Tokyo date +%Y%m%d-%H%M)
+          python -c "import sys; sys.path.insert(0,'tools'); import build_japan as b; b.catalog('out', '$VER')"
+          ls out/*.gz | wc -l
+          gh release create "$TAG" out/catalog.json out/*.gz --latest --target "$GITHUB_SHA" \
+            --title "道路データ $VER" \
+            --notes "Road ATC 用の道路データ（県ごと・高速道路の路線ごと）。© OpenStreetMap contributors (ODbL)。標高は国土地理院 標高タイルを加工して作成。"
+          # 古い版は 2 つだけ残す
+          gh release list --limit 100 --json tagName -q '.[].tagName' | grep '^data-' | sort -r | tail -n +3 | while read t; do
+            gh release delete "$t" --yes --cleanup-tag || true
+          done
